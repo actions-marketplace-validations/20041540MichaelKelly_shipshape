@@ -13,7 +13,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27"
@@ -21,12 +21,14 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
+      - name: Test the in-browser engine on the website
+        run: node test/web-engine.js web/index.html
       - name: Check for known vulnerabilities in Go and its standard library
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
   action:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run the action against the example (expects blockers)
         id: scan
         uses: ./

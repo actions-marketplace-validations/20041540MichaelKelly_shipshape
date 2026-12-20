@@ -1,0 +1,113 @@
+// Runs the in-browser engine from web/index.html under Node against the same
+// cases as the Go tests. Usage: node test/web-engine.js web/index.html
+const fs = require("fs"), assert = require("assert");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const src = html.match(/<script id="engine">([\s\S]*?)<\/script>/)[1];
+const m = { exports: {} };
+new Function("module", src)(m);
+const E = m.exports;
+// Same cases as the Go tests.
+const svc = `apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-gw
+spec:
+  selector: {app: gw}
+  externalIPs:
+  - 192.0.2.4
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: empty-list
+spec:
+  externalIPs: []
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: null-value
+spec:
+  externalIPs:
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nested-list
+spec:
+  externalIPs:
+    - 192.0.2.9
+`;
+let ev = E.evaluate(E.parseSource(svc, "svc.yaml"), 33, 36);
+assert.deepStrictEqual(ev.findings.map(f => f.res.name), ["legacy-gw", "nested-list"]);
+assert.strictEqual(ev.scanned, 4); assert.strictEqual(ev.ready, 2);
+assert.strictEqual(E.evaluate(E.parseSource(svc, "svc.yaml"), 30, 35).findings.length, 0);
+assert(E.markdownReport(ev, 33, 36).includes("`spec.externalIPs`"));
+const js = '{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Service","metadata":{"name":"a"},"spec":{"externalIPs":["192.0.2.1"]}},{"apiVersion":"v1","kind":"Service","metadata":{"name":"b"},"spec":{"externalIPs":[]}}]}';
+ev = E.evaluate(E.parseSource(js, "svc.json"), 35, 37);
+assert.deepStrictEqual(ev.findings.map(f => f.res.name), ["a"]);
+const cfg = `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+---
+apiVersion: v1
+kind: Config
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+---
+apiVersion: kind.x-k8s.io/v1alpha4
+kind: Cluster
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: real}
+`;
+ev = E.evaluate(E.parseSource(cfg, "k.yaml"), 30, 33);
+assert.strictEqual(ev.ignored, 4); assert.strictEqual(ev.scanned, 1); assert.strictEqual(ev.ready, 1);
+assert.strictEqual(E.coverage(24, 37).length, 0);
+const c = E.coverage(14, 38);
+assert(c[0].includes("before v1.16") && c[1].includes("Removals in v1.38 are"));
+// Field rules: the same fixture and expectations as fields_test.go.
+const path = require("path");
+const fieldsSrc = fs.readFileSync(path.join(__dirname, "fields.yaml"), "utf8");
+const id = f => f.rule ? "field/" + f.rule : (f.status === "notice" ? "deprecated-api/" : "removed-api/") + f.res.apiVersion + "/" + f.res.kind;
+const summarize = r => r.findings.map(f => `${f.res.kind}/${f.res.name} ${id(f)} ${E.label(f)} @${f.fieldLine || f.res.line || 0}`).sort();
+ev = E.evaluate(E.parseSource(fieldsSrc, "fields.yaml"), 35, 36);
+assert.deepStrictEqual(summarize(ev), [
+  "CronJob/backup field/apparmor-annotation Annotation deprecated since v1.30 @38",
+  "CronJob/backup field/volume-rbd Not working since v1.31 @46",
+  "Deployment/docs field/seccomp-annotation Ignored since v1.25 @16",
+  "Deployment/docs field/volume-gitrepo Breaks at v1.36 @25",
+  "Deployment/old-and-gitrepo field/volume-gitrepo Breaks at v1.36 @127",
+  "Deployment/old-and-gitrepo removed-api/extensions/v1beta1/Deployment Already not served on v1.16+ @118",
+  "Ingress/api field/ingress-nginx-annotations Controller retired @87",
+  "Ingress/shop field/ingress-nginx-annotations Controller retired @78",
+  "IngressClass/nginx field/ingress-nginx-class Controller retired @96",
+  "PersistentVolume/shared field/volume-cephfs Not working since v1.31 @57",
+  "Pod/legacy-ebs field/volume-awselasticblockstore In-tree driver removed in v1.27 @70",
+].sort());
+assert.deepStrictEqual([ev.scanned, ev.breaking, ev.deprecated, ev.ready], [10, 4, 4, 2]);
+let early = summarize(E.evaluate(E.parseSource(fieldsSrc, "fields.yaml"), 22, 24)).join("\n");
+assert(early.includes("Deployment/docs field/volume-gitrepo Deprecated, stops working in v1.36 @25"));
+assert(early.includes("Deployment/docs field/seccomp-annotation Deprecated since v1.19 @16"));
+assert(!early.includes("awselasticblockstore") && !early.includes("apparmor"));
+const later = summarize(E.evaluate(E.parseSource(fieldsSrc, "fields.yaml"), 30, 31)).join("\n");
+assert(later.includes("field/volume-rbd Breaks at v1.31") && later.includes("field/volume-cephfs Breaks at v1.31"));
+const jd = '{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"j"},"spec":{"template":{"metadata":{"annotations":{"container.seccomp.security.alpha.kubernetes.io/app":"runtime/default"}},"spec":{"volumes":[{"name":"gitRepo","emptyDir":{}},{"name":"src","gitRepo":{"repository":"x"}}]}}}}';
+assert.deepStrictEqual(summarize(E.evaluate(E.parseSource(jd, "d.json"), 35, 36)),
+  ["Deployment/j field/seccomp-annotation Ignored since v1.25 @0", "Deployment/j field/volume-gitrepo Breaks at v1.36 @0"]);
+assert(E.markdownReport(ev, 35, 36).includes("| Breaks at v1.36 | Deployment/docs | `gitRepo volume` |"));
+
+// Regressions: a block scalar as a list item, and nested flow mappings.
+const q = E.parseSource("apiVersion: v1\nkind: Pod\nmetadata:\n  name: q\n  annotations: {outer: {container.seccomp.security.alpha.kubernetes.io/a: x}}\nspec:\n  containers:\n  - args:\n    - |\n      volumes:\n      - gitRepo: {}\n    name: c\n", "q.yaml")[0].entries.map(e => e.path).join("\n");
+assert(!q.includes("args[].volumes"));
+assert(q.includes("metadata.annotations.outer.container.seccomp.security.alpha.kubernetes.io/a"));
+assert(q.includes("spec.containers[].name"));
+
+// The bundled example must still give the published numbers.
+const ex = html.match(/var EXAMPLE = \[([\s\S]*?)\]\.join/)[1];
+const exText = eval("[" + ex + "]").join("\n");
+ev = E.evaluate(E.parseSource(exText, "pasted.yaml"), 24, 33);
+assert.deepStrictEqual([ev.scanned, ev.breaking, ev.deprecated, ev.ready], [7, 4, 1, 2]);
+console.log("web engine: all checks passed");

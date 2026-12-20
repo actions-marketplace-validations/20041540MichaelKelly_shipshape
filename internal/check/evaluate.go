@@ -29,6 +29,10 @@ type Finding struct {
 	Status     Status
 	Removed    int
 	Deprecated int
+	Field      string // set when a field, volume or annotation, not the apiVersion, is the problem
+	FieldLine  int    // line of that field, 0 when unknown
+	RuleID     string // FieldRule.ID for field findings
+	Headline   string // status text for field findings
 	Repl       string
 	Since      int
 	Steps      []Step
@@ -45,15 +49,39 @@ type Result struct {
 	Deprecated int
 	Ready      int
 	Templated  int
+	Ignored    int      // configuration files that are not cluster resources
+	Caveats    []string // what the rules cannot vouch for on this upgrade
+}
+
+// Coverage lists what a scan from v1.<cur> to v1.<tgt> cannot vouch for.
+func Coverage(cur, tgt int) []string {
+	var out []string
+	if cur < FirstCovered {
+		out = append(out, fmt.Sprintf("Removals before v1.%d are not checked. Upgrades from v1.%d may hit removals this report does not list.", FirstCovered, cur))
+	}
+	if tgt > VerifiedThrough {
+		span := fmt.Sprintf("v1.%d", tgt)
+		if tgt > VerifiedThrough+1 {
+			span = fmt.Sprintf("v1.%d to v1.%d", VerifiedThrough+1, tgt)
+		}
+		out = append(out, fmt.Sprintf("Rules were last checked against v1.%d. Removals in %s are not covered yet, so check the Deprecated API Migration Guide for that range.", VerifiedThrough, span))
+	}
+	return out
 }
 
 // Evaluate checks resources for an upgrade from v1.<cur> to v1.<tgt>.
 func Evaluate(resources []Resource, cur, tgt int) Result {
-	var res Result
+	res := Result{Caveats: Coverage(cur, tgt)}
 	flagged := 0
 	for _, r := range resources {
 		if r.Templated {
 			res.Templated++
+			continue
+		}
+		if IsConfigFile(r.APIVersion, r.Kind) {
+			if !r.Nested {
+				res.Ignored++
+			}
 			continue
 		}
 		rule := findRule(r.APIVersion, r.Kind)
@@ -63,6 +91,7 @@ func Evaluate(resources []Resource, cur, tgt int) Result {
 		if !r.Nested {
 			res.Scanned++
 		}
+		var found []Finding
 		if rule != nil {
 			f := Finding{Resource: r, Removed: rule.Removed, Status: Warning}
 			if cur >= rule.Removed {
@@ -101,15 +130,31 @@ func Evaluate(resources []Resource, cur, tgt int) Result {
 				f.Notes = deadEnd
 			}
 			f.Auto = rule.Repl != "" && len(f.Steps) == 1 && !rule.Manual && !r.Nested
-			res.Findings = append(res.Findings, f)
-			if !r.Nested {
-				flagged++
-			}
-			continue
+			found = append(found, f)
+		} else if dep := findDeprecation(r.APIVersion, r.Kind); dep != nil && tgt >= dep.Deprecated {
+			found = append(found, Finding{Resource: r, Status: Notice, Deprecated: dep.Deprecated, Repl: dep.Repl, Notes: dep.Notes, MigrateNow: true})
 		}
-		if dep := findDeprecation(r.APIVersion, r.Kind); dep != nil && tgt >= dep.Deprecated {
-			res.Findings = append(res.Findings, Finding{Resource: r, Status: Notice, Deprecated: dep.Deprecated, Repl: dep.Repl, Notes: dep.Notes, MigrateNow: true})
+		if !r.Nested {
+			found = append(found, fieldFindings(r, cur, tgt)...)
+		}
+		res.Findings = append(res.Findings, found...)
+		// A nested reference counts once per finding. A resource counts once
+		// however many findings it has, by its most serious one.
+		if r.Nested {
+			for _, f := range found {
+				if f.Status <= Blocker {
+					res.Breaking++
+				} else {
+					res.Deprecated++
+				}
+			}
+		} else if len(found) > 0 {
 			flagged++
+			if worst(found) <= Blocker {
+				res.Breaking++
+			} else {
+				res.Deprecated++
+			}
 		}
 	}
 	sort.SliceStable(res.Findings, func(a, b int) bool {
@@ -119,20 +164,109 @@ func Evaluate(resources []Resource, cur, tgt int) Result {
 		}
 		return fa.Removed < fb.Removed
 	})
-	for _, f := range res.Findings {
-		if f.Status == Broken || f.Status == Blocker {
-			res.Breaking++
-		}
-	}
-	res.Deprecated = len(res.Findings) - res.Breaking
 	if res.Ready = res.Scanned - flagged; res.Ready < 0 {
 		res.Ready = 0
 	}
 	return res
 }
 
+func worst(fs []Finding) Status {
+	w := Notice
+	for _, f := range fs {
+		if f.Status < w {
+			w = f.Status
+		}
+	}
+	return w
+}
+
+// fieldFindings applies the field rules to a resource for an upgrade from
+// v1.<cur> to v1.<tgt>.
+func fieldFindings(r Resource, cur, tgt int) []Finding {
+	var out []Finding
+	for _, fr := range FieldRules {
+		line, ok := fr.Match(r)
+		if !ok {
+			continue
+		}
+		f := Finding{Resource: r, Status: Notice, Field: fr.Subject, FieldLine: line, RuleID: fr.ID,
+			Removed: fr.Removed, Deprecated: fr.Deprecated, Repl: fr.Repl, Notes: fr.Notes, MigrateNow: true}
+		switch fr.Effect {
+		case Breaks:
+			switch {
+			case cur >= fr.Removed:
+				f.Status, f.Headline = Broken, fmt.Sprintf("Not working since v1.%d", fr.Removed)
+			case tgt >= fr.Removed:
+				f.Status, f.Headline = Blocker, fmt.Sprintf("Breaks at v1.%d", fr.Removed)
+			default:
+				f.Status, f.Headline = Warning, fmt.Sprintf("Deprecated, stops working in v1.%d", fr.Removed)
+			}
+		case Ignored:
+			switch {
+			case tgt >= fr.Removed:
+				f.Headline = fmt.Sprintf("Ignored since v1.%d", fr.Removed)
+			case tgt >= fr.Deprecated:
+				f.Headline = fmt.Sprintf("Deprecated since v1.%d", fr.Deprecated)
+			default:
+				continue
+			}
+		case NeedsDriver:
+			if tgt < fr.Removed {
+				continue
+			}
+			f.Headline = fmt.Sprintf("In-tree driver removed in v1.%d", fr.Removed)
+		case Advisory:
+			if tgt < fr.Deprecated {
+				continue
+			}
+			f.Headline = fr.Label
+			if f.Headline == "" {
+				f.Headline = fmt.Sprintf("Field deprecated since v1.%d", fr.Deprecated)
+			}
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// Where is the file and line to point at: the field when known, otherwise
+// the resource.
+func (f Finding) Where() string {
+	if f.FieldLine > 0 {
+		return fmt.Sprintf("%s:%d", f.Resource.File, f.FieldLine)
+	}
+	return f.Resource.where()
+}
+
+// Line is the line to annotate, 0 when unknown.
+func (f Finding) Line() int {
+	if f.FieldLine > 0 {
+		return f.FieldLine
+	}
+	return f.Resource.Line
+}
+
+// Subject is what the finding is about: the apiVersion or a field.
+func (f Finding) Subject() string {
+	if f.Field != "" {
+		return f.Field
+	}
+	return f.Resource.APIVersion
+}
+
+// Replacement is what to move to, in words.
+func (f Finding) Replacement() string {
+	if f.Repl == "" {
+		return "no replacement API"
+	}
+	return f.Repl
+}
+
 // Label is the short status text for a finding.
 func (f Finding) Label() string {
+	if f.Headline != "" {
+		return f.Headline
+	}
 	switch f.Status {
 	case Broken:
 		return fmt.Sprintf("Already not served on v1.%d+", f.Removed)
@@ -146,7 +280,7 @@ func (f Finding) Label() string {
 
 // Advice says when and how the resource can be migrated.
 func (f Finding) Advice(cur int) string {
-	if f.Repl == "" || f.Status == Notice {
+	if f.Repl == "" || f.Status == Notice || f.Field != "" {
 		return ""
 	}
 	if len(f.Steps) > 1 {

@@ -27,9 +27,9 @@ func (res Result) Verdict(cur, tgt int) string {
 	case res.Scanned == 0 && len(res.Findings) == 0:
 		return "No Kubernetes resources found to check."
 	case res.Breaking > 0:
-		return fmt.Sprintf("Not ready for v1.%d: %d of %d resources use an API that v1.%d no longer serves.", tgt, res.Breaking, res.Scanned, tgt)
+		return fmt.Sprintf("Not ready for v1.%d: %d of %d resources use an API or feature that v1.%d no longer supports.", tgt, res.Breaking, res.Scanned, tgt)
 	case res.Deprecated > 0:
-		return fmt.Sprintf("Ready for v1.%d, with %d deprecated API(s) to plan for.", tgt, res.Deprecated)
+		return fmt.Sprintf("Ready for v1.%d, with %d deprecation(s) to plan for.", tgt, res.Deprecated)
 	}
 	return fmt.Sprintf("Ready for v1.%d: all %d resources use API versions it still serves.", tgt, res.Scanned)
 }
@@ -38,17 +38,19 @@ func (res Result) Verdict(cur, tgt int) string {
 func Text(res Result, cur, tgt int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Shipshape: v1.%d -> v1.%d\n%s\n", cur, tgt, res.Verdict(cur, tgt))
+	for _, c := range res.Caveats {
+		fmt.Fprintf(&b, "note: %s\n", c)
+	}
 	fmt.Fprintf(&b, "scanned %d | break %d | deprecated %d | ready %d\n", res.Scanned, res.Breaking, res.Deprecated, res.Ready)
 	if res.Templated > 0 {
 		fmt.Fprintf(&b, "skipped %d resource(s) with unrendered template values (run helm template first)\n", res.Templated)
 	}
+	if res.Ignored > 0 {
+		fmt.Fprintf(&b, "ignored %d configuration file(s) that are not cluster resources (Kustomization, kubeconfig, component config)\n", res.Ignored)
+	}
 	for _, f := range res.Findings {
 		r := f.Resource
-		repl := f.Repl
-		if repl == "" {
-			repl = "no replacement API"
-		}
-		fmt.Fprintf(&b, "\n[%s] %s\n  %s\n  %s -> %s\n", f.Label(), r.title(), r.where(), r.APIVersion, repl)
+		fmt.Fprintf(&b, "\n[%s] %s\n  %s\n  %s -> %s\n", f.Label(), r.title(), f.Where(), f.Subject(), f.Replacement())
 		if d := f.Detail(cur); d != "" {
 			fmt.Fprintf(&b, "  %s\n", d)
 		}
@@ -75,14 +77,20 @@ func mdSafe(s string) string {
 func Markdown(res Result, cur, tgt int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Kubernetes upgrade readiness: v1.%d to v1.%d\n\n**%s**\n\n", cur, tgt, res.Verdict(cur, tgt))
+	for _, c := range res.Caveats {
+		fmt.Fprintf(&b, "> **Note:** %s\n\n", c)
+	}
 	fmt.Fprintf(&b, "- Resources scanned: %d\n- Break on upgrade: %d\n- Deprecated: %d\n- Ready: %d\n", res.Scanned, res.Breaking, res.Deprecated, res.Ready)
 	if res.Templated > 0 {
 		fmt.Fprintf(&b, "- Skipped (unrendered template values): %d\n", res.Templated)
 	}
+	if res.Ignored > 0 {
+		fmt.Fprintf(&b, "- Ignored (configuration files, not cluster resources): %d\n", res.Ignored)
+	}
 	if len(res.Findings) == 0 {
 		return b.String()
 	}
-	b.WriteString("\n| Status | Resource | Current API | Replace with | Where |\n|---|---|---|---|---|\n")
+	b.WriteString("\n| Status | Resource | Uses | Replace with | Where |\n|---|---|---|---|---|\n")
 	for _, f := range res.Findings {
 		r := f.Resource
 		name := mdSafe(r.title())
@@ -93,10 +101,12 @@ func Markdown(res Result, cur, tgt int) string {
 			name += " (nested reference)"
 		}
 		repl := "No replacement API"
-		if f.Repl != "" {
+		if f.Field != "" {
+			repl = f.Repl
+		} else if f.Repl != "" {
 			repl = "`" + f.Repl + "`"
 		}
-		fmt.Fprintf(&b, "| %s | %s | `%s` | %s | %s |\n", f.Label(), name, mdSafe(r.APIVersion), repl, mdSafe(r.where()))
+		fmt.Fprintf(&b, "| %s | %s | `%s` | %s | %s |\n", f.Label(), name, mdSafe(f.Subject()), repl, mdSafe(f.Where()))
 	}
 	b.WriteString("\n### Notes\n\n")
 	for _, f := range res.Findings {
@@ -124,17 +134,13 @@ func GitHubAnnotations(res Result, cur int) string {
 			level = "error"
 		}
 		r := f.Resource
-		repl := f.Repl
-		if repl == "" {
-			repl = "no replacement API"
-		}
-		msg := fmt.Sprintf("%s uses %s. Replace with %s.", r.title(), r.APIVersion, repl)
+		msg := fmt.Sprintf("%s uses %s. Replace with %s.", r.title(), f.Subject(), f.Replacement())
 		if d := f.Detail(cur); d != "" {
 			msg += " " + d
 		}
 		props := "file=" + escProp.Replace(r.File)
-		if r.Line > 0 {
-			props += fmt.Sprintf(",line=%d", r.Line)
+		if f.Line() > 0 {
+			props += fmt.Sprintf(",line=%d", f.Line())
 		}
 		props += ",title=" + escProp.Replace(f.Label())
 		fmt.Fprintf(&b, "::%s %s::%s\n", level, props, escData.Replace(msg))
@@ -178,30 +184,25 @@ func SARIF(res Result, cur int) (string, error) {
 	seen := map[string]bool{}
 	for _, f := range res.Findings {
 		r := f.Resource
-		id := "removed-api/" + r.APIVersion + "/" + r.Kind
+		id := f.ID()
 		level := "warning"
 		if f.Status == Broken || f.Status == Blocker {
 			level = "error"
 		} else if f.Status == Notice {
-			id = "deprecated-api/" + r.APIVersion + "/" + r.Kind
 			level = "note"
 		}
 		if !seen[id] {
 			seen[id] = true
-			rules = append(rules, rule{ID: id, Name: r.Kind + " " + r.APIVersion, Desc: msg{f.Label() + ": " + r.Kind + " " + r.APIVersion}, Help: guide})
+			rules = append(rules, rule{ID: id, Name: r.Kind + " " + f.Subject(), Desc: msg{f.Label() + ": " + r.Kind + " " + f.Subject()}, Help: guide})
 		}
-		repl := f.Repl
-		if repl == "" {
-			repl = "no replacement API"
-		}
-		text := fmt.Sprintf("%s uses %s. Replace with %s.", r.title(), r.APIVersion, repl)
+		text := fmt.Sprintf("%s uses %s. Replace with %s.", r.title(), f.Subject(), f.Replacement())
 		if d := f.Detail(cur); d != "" {
 			text += " " + d
 		}
 		var loc location
 		loc.Physical.Artifact.URI = r.File
-		if r.Line > 0 {
-			loc.Physical.Region = &region{r.Line}
+		if f.Line() > 0 {
+			loc.Physical.Region = &region{f.Line()}
 		}
 		results = append(results, result{RuleID: id, Level: level, Message: msg{text}, Locations: []location{loc}})
 	}
@@ -212,6 +213,83 @@ func SARIF(res Result, cur int) (string, error) {
 			"tool":    map[string]any{"driver": map[string]any{"name": "Shipshape", "informationUri": guide, "rules": rules}},
 			"results": results,
 		}},
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	return string(out) + "\n", err
+}
+
+// ID names the rule behind a finding, the same in SARIF and JSON output.
+func (f Finding) ID() string {
+	r := f.Resource
+	switch {
+	case f.RuleID != "":
+		return "field/" + f.RuleID
+	case f.Status == Notice:
+		return "deprecated-api/" + r.APIVersion + "/" + r.Kind
+	}
+	return "removed-api/" + r.APIVersion + "/" + r.Kind
+}
+
+func (s Status) String() string {
+	return [...]string{"broken", "blocker", "warning", "notice"}[s]
+}
+
+// JSONSchemaVersion changes only when a field is removed or changes meaning.
+const JSONSchemaVersion = 1
+
+// JSON renders the result for scripts and dashboards.
+func JSON(res Result, cur, tgt int) (string, error) {
+	type finding struct {
+		Status      string `json:"status"` // broken, blocker, warning or notice
+		Label       string `json:"label"`
+		Rule        string `json:"rule"`
+		Kind        string `json:"kind"`
+		Name        string `json:"name,omitempty"`
+		Namespace   string `json:"namespace,omitempty"`
+		APIVersion  string `json:"apiVersion"`
+		Field       string `json:"field,omitempty"`
+		Replacement string `json:"replacement"`
+		File        string `json:"file"`
+		Line        int    `json:"line,omitempty"`
+		Nested      bool   `json:"nested,omitempty"`
+		AutoFix     bool   `json:"autoFix"`
+		Detail      string `json:"detail,omitempty"`
+	}
+	type summary struct {
+		Scanned    int `json:"scanned"`
+		Breaking   int `json:"breaking"`
+		Deprecated int `json:"deprecated"`
+		Ready      int `json:"ready"`
+		Skipped    int `json:"skippedTemplated"`
+		Ignored    int `json:"ignoredConfigFiles"`
+	}
+	doc := struct {
+		SchemaVersion int       `json:"schemaVersion"`
+		Current       string    `json:"current"`
+		Target        string    `json:"target"`
+		Ready         bool      `json:"ready"`
+		Verdict       string    `json:"verdict"`
+		Summary       summary   `json:"summary"`
+		Caveats       []string  `json:"caveats"`
+		Findings      []finding `json:"findings"`
+	}{
+		SchemaVersion: JSONSchemaVersion,
+		Current:       fmt.Sprintf("1.%d", cur),
+		Target:        fmt.Sprintf("1.%d", tgt),
+		Ready:         res.Breaking == 0,
+		Verdict:       res.Verdict(cur, tgt),
+		Summary:       summary{res.Scanned, res.Breaking, res.Deprecated, res.Ready, res.Templated, res.Ignored},
+		Caveats:       append([]string{}, res.Caveats...),
+		Findings:      []finding{},
+	}
+	for _, f := range res.Findings {
+		r := f.Resource
+		doc.Findings = append(doc.Findings, finding{
+			Status: f.Status.String(), Label: f.Label(), Rule: f.ID(),
+			Kind: r.Kind, Name: r.Name, Namespace: r.Namespace, APIVersion: r.APIVersion,
+			Field: f.Field, Replacement: f.Replacement(), File: r.File, Line: f.Line(),
+			Nested: r.Nested, AutoFix: f.Auto, Detail: f.Detail(cur),
+		})
 	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	return string(out) + "\n", err
